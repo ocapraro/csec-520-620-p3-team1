@@ -1,0 +1,75 @@
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+if __package__:
+    from .Forest import Forest
+else:
+    from Forest import Forest
+
+
+def load_features(data):
+    """Encode CloudTrail event attributes for Isolation Forest training."""
+    categorical_columns = [
+        "eventName",
+        "eventSource",
+        "awsRegion",
+        "userIdentitytype",
+        "eventType",
+        "userAgent",
+        "errorCode",
+        "requestParametersinstanceType",
+    ]
+    categories = data[categorical_columns].astype("string").fillna("unknown")
+    # Keep the client family rather than thousands of version/OS combinations.
+    categories["userAgent"] = categories["userAgent"].str.split().str[0].str.split("/").str[0]
+    features = pd.get_dummies(categories, dtype="float32", sparse=True)
+    event_time = pd.to_datetime(data["eventTime"], utc=True, errors="raise")
+    features["event_hour"] = pd.arrays.SparseArray(event_time.dt.hour, fill_value=0)
+    features["event_day_of_week"] = pd.arrays.SparseArray(
+        event_time.dt.day_of_week, fill_value=0
+    )
+    # Retrospective features: these describe completed sessions, not live alerts.
+    context = data[["session_id", "userIdentityarn", "eventSource", "eventName",
+                    "sourceIPAddress"]].copy()
+    context["event_time"] = event_time
+    context["has_error"] = data["errorCode"].notna().astype(float)
+    # Do not merge different callers that happen to share a session identifier.
+    missing_session = pd.Series(
+        [f"missing-{i}" for i in range(len(data))], index=data.index
+    )
+    context["session_id"] = context["session_id"].fillna(missing_session)
+    groups = context.groupby(["userIdentityarn", "session_id"], dropna=False)
+    numeric = pd.DataFrame(index=data.index)
+    numeric["session_event_count"] = groups["eventName"].transform("size")
+    numeric["session_service_count"] = groups["eventSource"].transform("nunique")
+    numeric["session_action_count"] = groups["eventName"].transform("nunique")
+    numeric["session_ip_count"] = groups["sourceIPAddress"].transform("nunique")
+    duration = (groups["event_time"].transform("max")
+                - groups["event_time"].transform("min")).dt.total_seconds()
+    numeric["session_duration_seconds"] = duration
+    for column in numeric:
+        features[column] = pd.arrays.SparseArray(
+            np.log1p(numeric[column]).astype("float32"), fill_value=0
+        )
+    features["session_error_fraction"] = pd.arrays.SparseArray(
+        groups["has_error"].transform("mean").astype("float32"), fill_value=0
+    )
+    return features
+
+
+def main():
+    data_path = Path(__file__).resolve().parents[2] / "data" / "train.csv"
+    data = pd.read_csv(data_path, low_memory=False)
+    features = load_features(data)
+
+    forest = Forest(data, n_estimators=200, contamination=0.01, sample_size=1024)
+    forest.train(features)
+
+    forest.data.nsmallest(100, "anomaly_score").to_csv("../../data/top_100_unusual_events.csv")
+    forest.visualize()
+
+
+if __name__ == "__main__":
+    main()
