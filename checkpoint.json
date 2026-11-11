@@ -1,5 +1,5 @@
 {
-  "dataset_version": "REPLACE with the team dataset version",
+  "dataset_version": "cloudtrail_strict_chronological_splits.zip",
   "label_sampling_description": "REPLACE with the verified validation sampling procedure",
   "events": "results/kmeans/validation_scores.csv",
   "labels": "data/validation_labels.csv",
