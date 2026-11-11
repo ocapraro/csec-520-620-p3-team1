@@ -1,0 +1,34 @@
+{
+  "dataset_version": "REPLACE with the team dataset version",
+  "label_sampling_description": "REPLACE with the verified validation sampling procedure",
+  "events": "results/kmeans/validation_scores.csv",
+  "labels": "data/validation_labels.csv",
+  "budgets": [
+    0.005,
+    0.01
+  ],
+  "bootstrap_repeats": 2000,
+  "bootstrap_seed": 42,
+  "scores": [
+    {
+      "model": "kmeans",
+      "path": "results/kmeans/validation_scores.csv",
+      "higher_is_suspicious": true
+    },
+    {
+      "model": "sigma",
+      "path": "data/sigma_validation.csv",
+      "higher_is_suspicious": true
+    },
+    {
+      "model": "if_event_only",
+      "path": "data/if_event_validation.csv",
+      "higher_is_suspicious": true
+    },
+    {
+      "model": "if_behavior",
+      "path": "data/if_behavior_validation.csv",
+      "higher_is_suspicious": true
+    }
+  ]
+}
