@@ -7,11 +7,11 @@ from pathlib import Path
 from .data_pipeline import CATEGORICAL, NUMERIC, normalize, read_events
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INPUTS_DIR = REPO_ROOT / "inputs"
+DATA_DIR = REPO_ROOT / "data"
 
-train = normalize(read_events(str(INPUTS_DIR / "train.csv"), "train"), "train")
+train = normalize(read_events(str(DATA_DIR / "train.csv"), "train"), "train")
 validation = normalize(
-    read_events(str(INPUTS_DIR / "validation.csv"), "validation"),
+    read_events(str(DATA_DIR / "validation.csv"), "validation"),
     "validation",
 )
 
@@ -40,10 +40,13 @@ results["cluster_id"] = distances.argmin(axis=1)
 results["distance_to_centroid"] = distances.min(axis=1)
 
 results["score"] = results["distance_to_centroid"] ** 2
+output_dir = Path("results/kmeans")
+output_dir.mkdir(parents=True, exist_ok=True)
 
-results.to_csv("train_scores.csv", index=False)
-
-print(f"Saved {len(results)} events to train_scores.csv")
+output_file = output_dir / "train_scores.csv"
+results.to_csv(output_file, index=False)
+print(f"Saved {len(results):,} training scores to {output_file.resolve()}")
+print(f"Saved {len(results)} events to {output_file.resolve()}")
 
 # PCA needs a dense matrix for this small training sample.
 train_dense = (
@@ -98,5 +101,7 @@ ax.set_title("K-means: training sample and centroids")
 ax.legend()
 fig.tight_layout()
 
-fig.savefig("kmeans_training_clusters.png", dpi=300)
+plot_file = output_dir / "kmeans_training_clusters.png"
+fig.savefig(plot_file, dpi=300, bbox_inches="tight")
+print(f"Saved plot to {plot_file.resolve()}")
 plt.show()

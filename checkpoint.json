@@ -17,7 +17,7 @@
     },
     {
       "model": "sigma",
-      "path": "data/sigma_validation.csv",
+      "path": "data/sigma_validation_scores.csv",
       "higher_is_suspicious": true
     },
     {
