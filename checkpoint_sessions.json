@@ -1,0 +1,18 @@
+{
+  "dataset_version": "session-split-received-2026-11-22",
+  "label_sampling_description": "Fill in the session-label sampling and adjudication procedure.",
+  "sessions": "results/kmeans_sessions/validation_session_scores.csv",
+  "validation_events": "data/validation.csv",
+  "labels": "data/session_labels.csv",
+  "budgets": [0.005, 0.01],
+  "bootstrap_repeats": 2000,
+  "scores": [
+    {
+      "model": "kmeans",
+      "unit": "session",
+      "path": "results/kmeans_sessions/validation_session_scores.csv",
+      "score_column": "score",
+      "higher_is_suspicious": true
+    }
+  ]
+}
