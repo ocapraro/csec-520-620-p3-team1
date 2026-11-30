@@ -10,6 +10,7 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -41,7 +42,8 @@ WEIGHTS = {
 }
 
 
-def weight_sessions(events: pd.DataFrame, sessions: pd.DataFrame) -> pd.DataFrame:
+def weight_sessions(events: pd.DataFrame, sessions: pd.DataFrame,
+                    reference_sessions: pd.DataFrame | None = None) -> pd.DataFrame:
     if events["eventID"].duplicated().any() or sessions["session_id"].duplicated().any():
         raise ValueError("Expected unique event IDs and session IDs")
     if set(events["session_id"]) != set(sessions["session_id"]):
@@ -82,9 +84,17 @@ def weight_sessions(events: pd.DataFrame, sessions: pd.DataFrame) -> pd.DataFram
     if not result["event_count"].eq(result["event_count_check"]).all():
         raise ValueError("Event counts do not match existing session scores")
     result = result.drop(columns="event_count_check")
-    result["forest_novelty"] = result["session_score"].rank(
-        pct=True, ascending=False
-    )
+    if reference_sessions is None:
+        result["forest_novelty"] = result["session_score"].rank(
+            pct=True, ascending=False
+        )
+    else:
+        reference = np.sort(reference_sessions["session_score"].to_numpy(dtype=float))
+        if not len(reference):
+            raise ValueError("Reference sessions cannot be empty")
+        result["forest_novelty"] = (
+            len(reference) - np.searchsorted(reference, result["session_score"], side="left")
+        ) / len(reference)
     result["cross_region_sweep"] = (
         (result["region_count"] >= 4) & (result["action_count"] >= 8)
     ).astype("int8")
