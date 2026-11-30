@@ -1,5 +1,4 @@
 from sklearn.ensemble import IsolationForest
-import matplotlib.pyplot as plt
 import numpy as np
 
 class Forest:
@@ -25,6 +24,8 @@ class Forest:
     print(self.data['anomaly'].value_counts().rename(index={1: "Not flagged", -1: "Flagged"}))
 
   def visualize(self):
+    import matplotlib.pyplot as plt
+
     normal = self.data[self.data['anomaly'] == 1]
     anomalies = self.data[self.data['anomaly'] == -1]
     fig, ax = plt.subplots()
