@@ -1,4 +1,6 @@
 from pathlib import Path
+import argparse
+import json
 
 import numpy as np
 import pandas as pd
@@ -56,19 +58,53 @@ def load_features(data):
     features["session_error_fraction"] = pd.arrays.SparseArray(
         groups["has_error"].transform("mean").astype("float32"), fill_value=0
     )
+    for column in (
+        "previous_failed_requests",
+        "previous_successful_requests",
+        "num_different_requests_made",
+        "avg_seconds_between_events",
+    ):
+        if column not in data:
+            raise ValueError(f"Training data is missing {column}")
+        values = pd.to_numeric(data[column], errors="raise")
+        if values.isna().any() or (values < 0).any():
+            raise ValueError(f"{column} must contain nonnegative values without blanks")
+        features[column] = pd.arrays.SparseArray(
+            np.log1p(values.to_numpy(dtype="float32")), fill_value=0
+        )
     return features
 
 
 def main():
-    data_path = Path(__file__).resolve().parents[2] / "data" / "train.csv"
-    data = pd.read_csv(data_path, low_memory=False)
+    root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description="Fit Isolation Forest on the session-aware training split")
+    parser.add_argument("--data", type=Path, default=root / "data/session_splits/train.csv")
+    parser.add_argument("--output-dir", type=Path, default=root / "results/forest_train")
+    args = parser.parse_args()
+    data = pd.read_csv(args.data, low_memory=False)
     features = load_features(data)
 
     forest = Forest(data, n_estimators=200, contamination=0.01, sample_size=1024)
     forest.train(features)
 
-    forest.data.nsmallest(100, "anomaly_score").to_csv("../../data/top_100_unusual_events.csv")
-    forest.visualize()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    forest.data.to_csv(args.output_dir / "scored_training_events.csv", index=False)
+    forest.data.nsmallest(100, "anomaly_score").to_csv(
+        args.output_dir / "top_100_unusual_training_events.csv", index=False
+    )
+    metadata = {
+        "input": str(args.data),
+        "training_events": len(data),
+        "feature_count": len(features.columns),
+        "flagged_events": int((forest.data["anomaly"] == -1).sum()),
+        "n_estimators": 200,
+        "contamination": 0.01,
+        "sample_size": 1024,
+        "random_state": 42,
+        "score_direction": "lower is more unusual",
+    }
+    (args.output_dir / "run_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print(json.dumps(metadata, indent=2))
 
 
 if __name__ == "__main__":
