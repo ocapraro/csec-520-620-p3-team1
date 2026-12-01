@@ -1,12 +1,10 @@
-"""Fit K-means on complete sessions and export one score per session."""
+"""Fit K-means on CloudTrail sessions and export one score per session."""
+
 import argparse
 import hashlib
 import json
-import platform
 import time
-import tracemalloc
 from pathlib import Path
-from importlib.metadata import version
 
 import joblib
 import numpy as np
@@ -16,49 +14,84 @@ from sklearn.decomposition import PCA
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+API_COLUMNS = ["eventSource", "eventName"]
+EVENT_COLUMNS = [
+    "eventID",
+    "eventTime",
+    "session_id",
+    "eventName",
+    "eventSource",
+    "awsRegion",
+    "errorCode",
+]
 FEATURES = [
-    "event_count", "failed_call_count", "failure_rate", "distinct_api_count",
-    "distinct_service_count", "distinct_region_count", "duration_seconds",
+    "event_count",
+    "failed_call_count",
+    "failure_rate",
+    "distinct_api_count",
+    "distinct_service_count",
+    "distinct_region_count",
+    "duration_seconds",
     "mean_gap_seconds",
+    "mean_api_rarity",
+    "max_api_rarity",
 ]
 
 
 def fingerprint(path):
-    with open(path, "rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def load_events(path):
-    events = pd.read_csv(path, dtype=str, keep_default_na=False, usecols=[
-        "eventID", "eventTime", "session_id", "eventName", "eventSource",
-        "awsRegion", "errorCode",
-    ])
+    events = pd.read_csv(
+        path, dtype=str, keep_default_na=False, usecols=EVENT_COLUMNS
+    )
     for column in events.columns:
         events[column] = events[column].str.strip()
+
     if events.empty or events.eventID.eq("").any() or events.eventID.duplicated().any():
         raise ValueError(f"Empty input or blank/duplicate event IDs in {path}")
     if events.session_id.eq("").any():
-        raise ValueError(f"Missing session IDs in {path}. Resolve the session membership upstream.")
+        raise ValueError(f"Missing session IDs in {path}")
+
     events["eventTime"] = pd.to_datetime(events.eventTime, utc=True, errors="raise")
     if events.eventTime.isna().any():
         raise ValueError(f"Missing event timestamps in {path}")
     return events
 
 
-def session_features(events):
+def session_features(events, action_counts, n_train_sessions):
     events = events.copy()
     events["failed"] = events.errorCode.ne("").astype(int)
+
+    actions = pd.MultiIndex.from_frame(events[API_COLUMNS])
+    counts = action_counts.reindex(actions, fill_value=0).to_numpy()
+    events["api_rarity"] = -np.log((counts + 1) / (n_train_sessions + 1))
+
     sessions = events.groupby("session_id", sort=True).agg(
-        session_start=("eventTime", "min"), session_end=("eventTime", "max"),
-        event_count=("eventID", "size"), failed_call_count=("failed", "sum"),
+        session_start=("eventTime", "min"),
+        session_end=("eventTime", "max"),
+        event_count=("eventID", "size"),
+        failed_call_count=("failed", "sum"),
         distinct_api_count=("eventName", "nunique"),
         distinct_service_count=("eventSource", "nunique"),
         distinct_region_count=("awsRegion", "nunique"),
+        mean_api_rarity=("api_rarity", "mean"),
+        max_api_rarity=("api_rarity", "max"),
     ).reset_index()
+
     sessions["failure_rate"] = sessions.failed_call_count / sessions.event_count
-    sessions["duration_seconds"] = (sessions.session_end - sessions.session_start).dt.total_seconds()
-    sessions["mean_gap_seconds"] = sessions.duration_seconds / (sessions.event_count - 1).clip(lower=1)
+    sessions["duration_seconds"] = (
+        sessions.session_end - sessions.session_start
+    ).dt.total_seconds()
+    sessions["mean_gap_seconds"] = (
+        sessions.duration_seconds / (sessions.event_count - 1).clip(lower=1)
+    )
     return sessions
 
 
@@ -73,81 +106,106 @@ def scored_sessions(model, sessions):
     return result
 
 
+def save_cluster_plot(model, scores, seed, output_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    scaled = model[0].transform(scores[FEATURES])
+    pca = PCA(n_components=2, random_state=seed).fit(scaled)
+    points = pca.transform(scaled)
+    centers = pca.transform(model[-1].cluster_centers_)
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+    for cluster in sorted(scores.cluster_id.unique()):
+        mask = scores.cluster_id.eq(cluster).to_numpy()
+        ax.scatter(
+            points[mask, 0], points[mask, 1],
+            s=12, alpha=0.5, label=f"Cluster {cluster}",
+        )
+    ax.scatter(
+        centers[:, 0], centers[:, 1],
+        marker="X", s=100, c="black", label="Centroids",
+    )
+    ax.set(
+        title="Training sessions and K-means centroids",
+        xlabel=f"PC1 ({pca.explained_variance_ratio_[0]:.1%} variance)",
+        ylabel=f"PC2 ({pca.explained_variance_ratio_[1]:.1%} variance)",
+    )
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, default=ROOT / "data/train.csv")
-    parser.add_argument("--validation", type=Path, default=ROOT / "data/validation.csv")
     parser.add_argument("--out", type=Path, default=ROOT / "results/kmeans_sessions")
     parser.add_argument("--clusters", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-init", type=int, default=10)
     args = parser.parse_args()
+
     if args.out.exists():
         parser.error("Choose a fresh --out directory for this run.")
-    train_events, validation_events = load_events(args.train), load_events(args.validation)
-    if set(train_events.eventID) & set(validation_events.eventID):
-        raise ValueError("Train and validation share event IDs")
-    if set(train_events.session_id) & set(validation_events.session_id):
-        raise ValueError("Train and validation share session IDs")
-    chronological = bool(train_events.eventTime.max() < validation_events.eventTime.min())
-    train, validation = session_features(train_events), session_features(validation_events)
-    if not 1 <= args.clusters <= len(train) or args.n_init < 1:
-        parser.error("Cluster count must fit the training population and n-init must be positive.")
-    model = make_pipeline(StandardScaler(), KMeans(
-        n_clusters=args.clusters, random_state=args.seed, n_init=args.n_init,
-    ))
-    tracemalloc.start()
-    start, cpu_start = time.perf_counter(), time.process_time()
-    model.fit(train[FEATURES])
-    fit_seconds, cpu_seconds = time.perf_counter() - start, time.process_time() - cpu_start
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+
+    events = load_events(args.train)
+    n_train_sessions = events.session_id.nunique()
+    if not 1 <= args.clusters <= n_train_sessions or args.n_init < 1:
+        parser.error(
+            "Clusters must be between 1 and the number of sessions, "
+            "and n-init must be positive."
+        )
+
+    train_actions = events[["session_id", *API_COLUMNS]].drop_duplicates()
+    action_counts = train_actions.groupby(API_COLUMNS).size()
+    sessions = session_features(events, action_counts, n_train_sessions)
+
+    model = make_pipeline(
+        StandardScaler(),
+        KMeans(n_clusters=args.clusters, random_state=args.seed, n_init=args.n_init),
+    )
     start = time.perf_counter()
-    validation_scores = scored_sessions(model, validation)
+    model.fit(sessions[FEATURES])
+    fit_seconds = time.perf_counter() - start
+
+    start = time.perf_counter()
+    scores = scored_sessions(model, sessions)
     score_seconds = time.perf_counter() - start
-    train_scores = scored_sessions(model, train)
+
     args.out.mkdir(parents=True)
-    train_scores.to_csv(args.out / "train_session_scores.csv", index=False)
-    validation_scores.to_csv(args.out / "validation_session_scores.csv", index=False)
+    scores.to_csv(args.out / "train_session_scores.csv", index=False)
     joblib.dump(model, args.out / "session_model.joblib")
+    joblib.dump(
+        {"action_counts": action_counts, "n_train_sessions": n_train_sessions},
+        args.out / "api_rarity_lookup.joblib",
+    )
+
     metadata = {
-        "evaluation_unit": "complete_session", "features": FEATURES,
-        "training_events": len(train_events), "training_sessions": len(train),
-        "validation_events": len(validation_events), "validation_sessions": len(validation),
-        "parameters": model[-1].get_params(), "fit_seconds": fit_seconds,
-        "fit_cpu_seconds": cpu_seconds, "validation_score_seconds": score_seconds,
-        "python_traced_peak_mib": peak / 1048576,
-        "memory_scope": "Python-traced allocations during preprocessing and fit",
-        "strict_chronological_boundary": chronological,
-        "train_time_min": str(train_events.eventTime.min()), "train_time_max": str(train_events.eventTime.max()),
-        "validation_time_min": str(validation_events.eventTime.min()), "validation_time_max": str(validation_events.eventTime.max()),
-        "shared_event_ids": 0, "shared_session_ids": 0,
-        "python": platform.python_version(), "platform": platform.platform(),
-        "versions": {name: version(name) for name in ["numpy", "pandas", "scikit-learn", "joblib"]},
-        "input_sha256": {str(path): fingerprint(path) for path in [args.train, args.validation]},
+        "evaluation_unit": "complete_session",
         "prediction_time": "after the session is complete",
+        "features": FEATURES,
+        "training_events": len(events),
+        "training_sessions": len(sessions),
+        "train_time_min": str(events.eventTime.min()),
+        "train_time_max": str(events.eventTime.max()),
+        "parameters": model[-1].get_params(),
+        "fit_seconds": fit_seconds,
+        "training_score_seconds": score_seconds,
+        "input_sha256": {str(args.train): fingerprint(args.train)},
     }
-    (args.out / "training_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    scaled = model[0].transform(train[FEATURES])
-    pca = PCA(n_components=2, random_state=args.seed).fit(scaled)
-    points, centers = pca.transform(scaled), pca.transform(model[-1].cluster_centers_)
-    fig, ax = plt.subplots(figsize=(9, 6))
-    for cluster in sorted(train_scores.cluster_id.unique()):
-        mask = train_scores.cluster_id.eq(cluster).to_numpy()
-        ax.scatter(points[mask, 0], points[mask, 1], s=12, alpha=.5, label=f"Cluster {cluster}")
-    ax.scatter(centers[:, 0], centers[:, 1], marker="X", s=100, c="black", label="Centroids")
-    ax.set(title="Training sessions and K-means centroids",
-           xlabel=f"PC1 ({pca.explained_variance_ratio_[0]:.1%} variance)",
-           ylabel=f"PC2 ({pca.explained_variance_ratio_[1]:.1%} variance)")
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(args.out / "training_session_clusters.png", dpi=200)
-    plt.close(fig)
-    print(f"Trained on {len(train):,} sessions; scored {len(validation):,} validation sessions.")
-    print(f"Strict chronological boundary: {chronological}. Recorded in training_metadata.json.")
+    (args.out / "training_metadata.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+
+    if len(scores) >= 2:
+        save_cluster_plot(
+            model, scores, args.seed, args.out / "training_session_clusters.png"
+        )
+
+    print(f"Trained on and scored {len(scores):,} sessions from {len(events):,} events.")
     print(f"Saved results to {args.out.resolve()}")
 
 
