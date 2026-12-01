@@ -3,6 +3,12 @@
 import argparse
 import math
 from pathlib import Path
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from sklearn.decomposition import TruncatedSVD
 
 import pandas as pd
 from sklearn.cluster import KMeans
@@ -73,6 +79,46 @@ def main():
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     results.to_csv(args.out, index=False)
+        # Fit the 2D projection on training events, then project the test events.
+    encoder = model.named_steps["columntransformer"]
+    kmeans = model.named_steps["kmeans"]
+
+    train_encoded = encoder.transform(train[CATEGORICAL])
+    test_encoded = encoder.transform(scored[CATEGORICAL])
+
+    projection = TruncatedSVD(n_components=2, random_state=42)
+    projection.fit(train_encoded)
+    points = projection.transform(test_encoded)
+    centers = projection.transform(kmeans.cluster_centers_)
+
+    # Keep cluster assignments in the same order as scored, before CSV sorting.
+    cluster_ids = distances.argmin(axis=1)
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+    for cluster_id in np.unique(cluster_ids):
+        mask = cluster_ids == cluster_id
+        ax.scatter(
+            points[mask, 0], points[mask, 1],
+            s=28, alpha=0.65, label=f"Cluster {cluster_id}",
+        )
+
+    ax.scatter(
+        centers[:, 0], centers[:, 1],
+        s=110, marker="X", color="black", label="Training centroids",
+    )
+
+    ax.set(
+        title="Held-out CloudTrail events by K-means cluster",
+        xlabel="SVD component 1",
+        ylabel="SVD component 2",
+    )
+    ax.legend()
+    fig.tight_layout()
+
+    plot_path = args.out.with_name(f"{args.out.stem.removesuffix('_scores')}_clusters.png")
+    fig.savefig(plot_path, dpi=200)
+    plt.close(fig)
+    print(f"Saved cluster plot to {plot_path}")
     print(f"Scored {len(results):,} events and flagged {cutoff:,} for review.")
 
 
