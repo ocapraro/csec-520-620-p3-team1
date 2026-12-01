@@ -7,8 +7,25 @@ import pandas as pd
 
 if __package__:
     from .Forest import Forest
+    from .weight_sessions import HIGH_IMPACT_ACTIONS, SECURITY_DISCOVERY_ACTIONS
 else:
     from Forest import Forest
+    from weight_sessions import HIGH_IMPACT_ACTIONS, SECURITY_DISCOVERY_ACTIONS
+
+
+# Isolation Forest is invariant to positive scaling of a single column. Repeated
+# columns instead increase the chance that a split uses the selected signal.
+EVENT_FEATURE_REPEATS = {
+    "high_impact_action": 24,
+    "denied_high_impact_action": 24,
+    "backup_high_impact_action": 16,
+    "security_tool_agent": 12,
+    "cross_region_sweep": 16,
+    "security_discovery_sweep": 12,
+    "repeated_dry_run": 8,
+    "high_error_fraction": 8,
+    "multi_service_probe": 6,
+}
 
 
 def load_features(data):
@@ -37,6 +54,22 @@ def load_features(data):
                     "sourceIPAddress"]].copy()
     context["event_time"] = event_time
     context["has_error"] = data["errorCode"].notna().astype(float)
+    action = data["eventName"].fillna("").astype(str)
+    error = data["errorCode"].fillna("").astype(str)
+    high_impact = action.isin(HIGH_IMPACT_ACTIONS)
+    context["high_impact_action"] = high_impact.astype("int8")
+    context["denied_high_impact_action"] = (
+        high_impact & error.str.contains("Denied|Unauthorized", case=False)
+    ).astype("int8")
+    context["backup_high_impact_action"] = (
+        high_impact & data["userIdentityuserName"].fillna("").eq("backup")
+    ).astype("int8")
+    context["security_tool_agent"] = data["userAgent"].fillna("").str.contains(
+        "kali|parrot", case=False
+    ).astype("int8")
+    context["security_discovery"] = action.isin(SECURITY_DISCOVERY_ACTIONS).astype("int8")
+    context["dry_run"] = error.str.contains("DryRun", case=False).astype("int8")
+    context["awsRegion"] = data["awsRegion"]
     # Do not merge different callers that happen to share a session identifier.
     missing_session = pd.Series(
         [f"missing-{i}" for i in range(len(data))], index=data.index
@@ -58,6 +91,30 @@ def load_features(data):
     features["session_error_fraction"] = pd.arrays.SparseArray(
         groups["has_error"].transform("mean").astype("float32"), fill_value=0
     )
+    region_count = groups["awsRegion"].transform("nunique")
+    action_count = groups["eventName"].transform("nunique")
+    service_count = groups["eventSource"].transform("nunique")
+    sweep = (region_count >= 4) & (action_count >= 8)
+    signals = {
+        "high_impact_action": context["high_impact_action"],
+        "denied_high_impact_action": context["denied_high_impact_action"],
+        "backup_high_impact_action": context["backup_high_impact_action"],
+        "security_tool_agent": context["security_tool_agent"],
+        "cross_region_sweep": sweep.astype("int8"),
+        "security_discovery_sweep": (
+            sweep & groups["security_discovery"].transform("max").eq(1)
+        ).astype("int8"),
+        "repeated_dry_run": groups["dry_run"].transform("sum").ge(3).astype("int8"),
+        "high_error_fraction": (
+            groups["has_error"].transform("mean").ge(.3)
+            & numeric["session_event_count"].ge(5)
+        ).astype("int8"),
+        "multi_service_probe": service_count.ge(4).astype("int8"),
+    }
+    for name, count in EVENT_FEATURE_REPEATS.items():
+        values = pd.arrays.SparseArray(signals[name].astype("float32"), fill_value=0)
+        for i in range(count):
+            features[f"{name}__weight{i}"] = values
     for column in (
         "previous_failed_requests",
         "previous_successful_requests",
@@ -80,11 +137,14 @@ def main():
     parser = argparse.ArgumentParser(description="Fit Isolation Forest on the session-aware training split")
     parser.add_argument("--data", type=Path, default=root / "data/session_splits/train.csv")
     parser.add_argument("--output-dir", type=Path, default=root / "results/forest_train")
+    parser.add_argument("--contamination", type=float, default=0.01)
     args = parser.parse_args()
     data = pd.read_csv(args.data, low_memory=False)
     features = load_features(data)
 
-    forest = Forest(data, n_estimators=200, contamination=0.01, sample_size=1024)
+    if not 0 < args.contamination <= 0.5:
+        raise ValueError("contamination must be in (0, 0.5]")
+    forest = Forest(data, n_estimators=200, contamination=args.contamination, sample_size=1024)
     forest.train(features)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -98,10 +158,11 @@ def main():
         "feature_count": len(features.columns),
         "flagged_events": int((forest.data["anomaly"] == -1).sum()),
         "n_estimators": 200,
-        "contamination": 0.01,
+        "contamination": args.contamination,
         "sample_size": 1024,
         "random_state": 42,
         "score_direction": "lower is more unusual",
+        "event_feature_repeats": EVENT_FEATURE_REPEATS,
     }
     (args.output_dir / "run_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps(metadata, indent=2))

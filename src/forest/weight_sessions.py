@@ -1,4 +1,4 @@
-"""Apply fixed, review-informed weights to existing forest session scores.
+"""Legacy post-processing experiment; not the current forest model.
 
 This does not fit a classifier or refit the Isolation Forest. Higher weighted
 scores mean higher review priority; they are not probabilities.
