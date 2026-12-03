@@ -7,9 +7,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .session_bootstrap import grouped_bootstrap
-from .session_kmeans import load_events
-from .session_metrics import metric_values, ranked_indices, tie_keys
+from sklearn.metrics import roc_auc_score
+
+from .bootstrap import grouped_bootstrap
+from .kmeans.session_kmeans import load_events
+from .metrics import classified_metrics, metric_values, ranked_indices, tie_keys
 
 
 def read_unique(path, identifier):
@@ -22,7 +24,7 @@ def read_unique(path, identifier):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="checkpoint_sessions.json")
+    parser.add_argument("--config", default="final_sessions.json")
     parser.add_argument("--out", type=Path, default=Path("results/session_evaluation"))
     args = parser.parse_args()
     cfg = json.loads(Path(args.config).read_text())
@@ -33,7 +35,7 @@ def main():
     if sessions.empty:
         raise ValueError("Empty validation session export")
     allowed = {"SUSPICIOUS": 1, "BENIGN": 0, "BENIGN_NOVEL": 0}
-    text = labels["label"].str.strip().str.upper()
+    text = labels["label"].astype("string").str.strip().str.upper()
     mapped = text.map(allowed)
     numeric = pd.to_numeric(labels["label"], errors="coerce")
     labels["label"] = mapped.fillna(numeric)
@@ -129,24 +131,42 @@ def main():
                 "selection_rule": "score descending, sha256(42:session_id) ascending",
                 "score_policy": policies[name],
             })
-            tag = f"{100 * budget:g}pct"
-            row = {"model": name, "budget": budget,
-                   "verified_validation_sessions": len(evaluation),
-                   "k_verified_subset": math.ceil(len(evaluation) * budget),
-                   "k_full_validation": k, "scope": "verified_validation_session_subset"}
-            for label, key in [("precision_at_k", f"precision_at_{tag}"),
-                               ("recall_at_k", f"recall_at_{tag}"),
-                               ("pr_auc", "pr_auc_trapezoidal"),
-                               ("benign_novel_share", f"benign_novel_share_at_{tag}")]:
-                row[label] = points[name][key]
-                ci = intervals["models"].get(name, {}).get(key, {})
-                row[label + "_ci_low"], row[label + "_ci_high"] = ci.get("low"), ci.get("high")
-            rows.append(row)
+            actual = evaluation["label"].to_numpy()
+            predicted = evaluation["session_id"].isin(selected["session_id"]).astype(int)
+            metrics = classified_metrics(actual, predicted)
+            (tn, fp), (fn, tp) = metrics["confusion_matrix"]
+            positive = metrics["per_class"]["1"]
+            rows.append({
+                "model": name,
+                "review_budget": budget,
+                "sessions_scored": len(sessions),
+                "sessions_reviewed": k,
+                "verified_sessions": len(evaluation),
+                "verified_alerts": tp + fp,
+                "unverified_alerts": k - tp - fp,
+                "true_positives": tp,
+                "false_positives": fp,
+                "true_negatives": tn,
+                "false_negatives": fn,
+                "accuracy": metrics["accuracy"],
+                "precision_on_verified_alerts": positive["precision"],
+                "recall_on_verified_sessions": positive["recall"],
+                "specificity": tn / (tn + fp) if tn + fp else None,
+                "f1": positive["f1"],
+                "roc_auc": float(roc_auc_score(actual, score_map[name]))
+                if np.unique(actual).size == 2 else None,
+                "average_precision": points[name]["average_precision"],
+                "pr_auc_trapezoidal": points[name]["pr_auc_trapezoidal"],
+            })
+    intervals["scope"] = (
+        "Verified-subset reranking. With partial labels, budget intervals "
+        "do not describe the full review queue metrics in comparison.csv."
+    )
     args.out.mkdir(parents=True)
     pd.DataFrame(rows).to_csv(args.out / "comparison.csv", index=False)
     pd.concat(queues).to_csv(args.out / "review_queues.csv", index=False)
     evaluation.to_csv(args.out / "verified_validation_sessions.csv", index=False)
-    outputs = {"metrics.json": points, "bootstrap_95ci.json": intervals,
+    outputs = {"metrics.json": rows, "bootstrap_95ci.json": intervals,
                "validation_thresholds.json": thresholds, "config_used.json": cfg,
                "label_audit.json": {
                    "provided_label_rows": len(labels), "validation_label_rows": len(validation_labels),

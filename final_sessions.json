@@ -1,0 +1,26 @@
+{
+  "sessions": "results/event_kmeans/test_session_scores.csv",
+  "labels": "data/test_session_labels.csv", 
+  "budgets": [0.005, 0.01],
+  "bootstrap_repeats": 2000,
+  "scores": [
+    {
+      "model": "kmeans",
+      "path": "results/event_kmeans/test_session_scores.csv",
+      "score_column": "score",
+      "higher_is_suspicious": true
+    },
+    {
+      "model": "isolation_forest",
+      "path": "results/forest_test/scored_test_sessions.csv",
+      "score_column": "session_score",
+      "higher_is_suspicious": false
+    },
+    {
+      "model": "sigma",
+      "path": "results/sigma_test/test_session_scores.csv",
+      "score_column": "score",
+      "higher_is_suspicious": true
+    }
+  ]
+}

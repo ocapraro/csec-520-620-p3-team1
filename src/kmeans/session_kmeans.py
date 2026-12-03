@@ -38,6 +38,15 @@ FEATURES = [
     "max_api_rarity",
 ]
 
+HISTORY_COLUMNS = [
+    "previous_failed_requests",
+    "previous_successful_requests",
+    "num_different_requests_made",
+    "avg_seconds_between_events",
+]
+
+EVENT_COLUMNS = EVENT_COLUMNS + HISTORY_COLUMNS
+FEATURES = FEATURES + HISTORY_COLUMNS
 
 def fingerprint(path):
     digest = hashlib.sha256()
@@ -62,6 +71,10 @@ def load_events(path):
     events["eventTime"] = pd.to_datetime(events.eventTime, utc=True, errors="raise")
     if events.eventTime.isna().any():
         raise ValueError(f"Missing event timestamps in {path}")
+
+    for column in HISTORY_COLUMNS:
+        events[column] = pd.to_numeric(events[column], errors="raise")
+
     return events
 
 
@@ -91,6 +104,19 @@ def session_features(events, action_counts, n_train_sessions):
     ).dt.total_seconds()
     sessions["mean_gap_seconds"] = (
         sessions.duration_seconds / (sessions.event_count - 1).clip(lower=1)
+    )
+
+    last_event_history = (
+    events.sort_values(["session_id", "eventTime", "eventID"])
+    .drop_duplicates("session_id", keep="last")
+    [["session_id", *HISTORY_COLUMNS]]
+)
+
+    if not np.isfinite(last_event_history[HISTORY_COLUMNS].to_numpy(dtype=float)).all():
+        raise ValueError("A session's last event has missing or invalid history values.")
+
+    sessions = sessions.merge(
+        last_event_history, on="session_id", how="left", validate="one_to_one"
     )
     return sessions
 
