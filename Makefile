@@ -8,7 +8,7 @@ PY := $(VENV)/bin/python
 help:
 	@echo "make setup      - create .venv and install requirements"
 	@echo "make reproduce  - train + evaluate, writing results/ (THE grading command)"
-	@echo "make forest-test-scores - rebuild session split and score forest test sessions"
+	@echo "make forest-test-scores - score existing train/test session splits"
 	@echo "make test       - run smoke tests"
 	@echo "make lint       - byte-compile check (stdlib only)"
 	@echo "make clean      - remove generated results"
@@ -22,10 +22,8 @@ setup:
 reproduce:
 	$(PY) -m src.train --config config.yaml
 
-# Recreate the held-out session scores expected by the combined metrics code.
-# Requires data/train.csv and data/labeled_sessions.csv.
+# Recreate forest scores from the existing session-aware train/test CSVs.
 forest-test-scores:
-	$(PY) scripts/build_small_test_split.py
 	$(PY) -m src.forest.score_unlabeled_test
 
 test:
